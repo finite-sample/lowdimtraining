@@ -1,107 +1,118 @@
-# Exploiting Gradient Correlations for Cheaper Training
+# How much of a neural network's first layer do we need to train?
 
-*(draft blog post ‑ June 2025)*
+When the inputs stay fixed, we can reuse much of the first layer's work. On two classification problems,
+refreshing the directions of the weight updates every ten steps cut the time for 80 training steps by
+about a third. **Stopping ordinary training earlier gave similar predictions in about the same time.**
+The choice depends on the training budget and the cost of getting a prediction wrong.
 
----
+## What happened
 
-## 1  Why Care About Gradient Computation?
+I trained the same 32-unit network with the same initial weights for each comparison. The two datasets are
+[phone activity recognition](https://archive.ics.uci.edu/dataset/240/human+activity+recognition+using+smartphones)
+(561 features) and [spoken letters](https://archive.ics.uci.edu/dataset/54/isolet) (617 features). Both
+use UCI's held-out participants. Lower log loss means the predicted probabilities assigned more probability
+to the correct labels on average.
 
-For modern neural nets the heaviest line‑item is usually **computing** gradients, not transmitting them. Every back‑prop step touches millions of parameters—even on a single GPU that adds up.
+| Task | Training | Steps | Fit time (ms) | Log loss | Accuracy |
+|---|---|---:|---:|---:|---:|
+| Phone activity | Ordinary | 80 | 145.7 | 0.1679 | 93.74% |
+| | Ordinary, shorter run | 52 | 96.9 | 0.1698 | 93.58% |
+| | Fixed directions | 86 | 91.7 | 0.2054 | 91.89% |
+| | Refreshed directions | 80 | 92.1 | 0.1682 | 93.70% |
+| Spoken letters | Ordinary | 80 | 154.8 | 0.1985 | 94.25% |
+| | Ordinary, shorter run | 53 | 102.3 | 0.2128 | 93.57% |
+| | Fixed directions | 85 | 99.3 | 0.2260 | 93.46% |
+| | Refreshed directions | 80 | 99.3 | 0.2088 | 93.83% |
 
-Most efficiency papers attack *communication* (PowerSGD, QSGD) or *parameter count* (LoRA, adapters, pruning). Here we ask a quieter question:
+[All runs behind the table](wider.csv) · [Protocol and sequence of decisions](protocol.md)
 
-> **If gradients are highly correlated, can we skip computing most of them?**
+Steps and fit times are medians. Each fit time includes all updates, basis construction, caching and
+conversion back to ordinary weights. I took the median of three timings per initialization and then the
+median over five initializations on one CPU thread of an Apple M4. The two predictive measures are means
+over the five initializations. The shorter runs use a step count chosen from training times alone.
+Loading, common preprocessing, timing calibration, validation and evaluation are outside the fit clock.
 
-The answer in small experiments is **“yes – with surprisingly little pain.”**
+The refreshed method beat the shorter ordinary run on log loss in three of five starts on each task.
+For spoken letters the difference ranged from −0.0139 to +0.0031. Including validation to choose the
+learning rate and momentum, the shorter ordinary run took 576 versus 631 ms on phone activity and
+645 versus 703 ms on spoken letters. The five starts share a test set and measure sensitivity to
+initialization. These experiments do not establish a general speed advantage.
 
----
+## Which work disappears?
 
-## 2  How This Relates to Existing Work
+Write the input matrix as X and the first-layer weights as W. Ordinarily each step forms XW on the
+forward pass and XᵀD on the backward pass, where D is the loss derivative with respect to XW.
 
-Below is a quick tour of **what has already been tried** and how our proposal differs.
+The [implementation](refresh.py) starts a block with a full gradient. QR factorization gives orthonormal
+columns Q spanning that gradient and the incoming momentum. Inside the block the weights are W₀ + QC.
+Only the small coefficient matrix C changes in the first layer. Cache A = XW₀ and Z = XQ once. Then
 
-* **Post‑computation gradient compression**
-  *Examples*: PowerSGD, QSGD, SignSGD.
-  *Goal*: shrink the **already‑computed** gradient before communication.
-  *Our difference*: we aim to **avoid computing** most coordinates at all.
+```text
+first-layer output before activation    A + ZC
+gradient with respect to C              ZᵀD
+first-layer update direction            Q Qᵀ XᵀD
+```
 
-* **Subspace fine‑tuning & intrinsic‑dimension work**
-  *Examples*: LoRA; Subspace Training.
-  *Goal*: restrict **parameter updates** to a fixed or randomly chosen low‑rank space for the entire run.
-  *Our difference*: we **learn** the subspace from *actual early‑run gradients* via SVD, then project **per‑step gradients** (not weights) into it.
+The first update is exact because the initial gradient and incoming momentum are in the span of Q.
+Later updates omit the part of the gradient perpendicular to that span. At a refresh the code folds the
+weights and momentum back into the original coordinates. The network used for prediction needs no cache.
 
-* **Temporal prediction & Krylov methods**
-  *Examples*: Temporal Predictive Coding; SKA‑SGD.
-  *Goal*: exploit recent gradient history to predict or project the next full gradient—mainly to cut **communication** or accelerate convergence.
-  *Our difference*: we reuse the prediction idea but turn it into **compute** savings *plus* add drift monitoring.
+For n observations, d input features, h hidden units and r basis vectors, the two large products in an
+ordinary step take about 2ndh multiply-adds. In an inner step they take about 2nrh. Each block still pays
+for the full gradient, QR, XQ, and folding the updates back. The two cached arrays occupy n(h + r)
+numbers. Narrow inputs offer little room for savings. Changing inputs invalidate the cache, which limits
+the method to fixed features or the first trainable layer above a frozen representation.
 
-* **Subspace refresh / drift control**
-  *Examples*: rarely explicit in prior work.
-  *Goal*: let the subspace evolve when it stops helping.
-  *Our implementation*: keep a *sentinel* set of true gradients; when loss reduction stalls or projection error spikes we **re‑SVD**.
+## What changed the conclusion?
 
-* **Gradient sparsification**
-  *Examples*: Strom 2015; Lin et al. 2018.
-  *Goal*: send only top‑k coordinates to save bandwidth.
-  *Our difference*: sparsification still pays full back‑prop compute; we aim to skip that cost.
+1. The [original notebooks](archive/) compared against numerical differentiation or timed different
+   amounts of work. Neither can measure savings against ordinary backpropagation.
+2. In the [pilot](runs.csv), a fixed basis learned from the first ten updates looked promising on wide
+   inputs. On unexpanded digits, ordinary training already took just 18 ms. Expanding digits to 2,144
+   features made the cache look faster relative to the wider network, but the small ordinary network
+   was both faster and more accurate.
+3. After selecting the learning rate and momentum on [validation data](check.csv), time-matched
+   ordinary training beat the fixed basis on log loss in all ten paired fits. The fixed basis uses the
+   columns of the weight change over the first ten steps.
+4. [Refreshing the basis](refresh.csv) improved on the fixed approach. Every spoken-letter run chose
+   the highest learning rate offered. [Widening the grid](wider.csv) with fresh initializations narrowed
+   the advantage over the shorter ordinary run. We used the same test sets throughout this exploration.
 
-## 3  A One‑Screen Prototype  A One‑Screen Prototype  A One‑Screen Prototype
+## Related work
 
-### 3.1 Warm‑up & SVD
+[Sequential subspace optimization](https://optimization-online.org/2005/10/1235/) uses gradients and
+earlier directions to restrict the search. [DLDR](https://arxiv.org/abs/2103.11154) learns small
+subspaces from training trajectories. [LoRA-FA](https://arxiv.org/abs/2308.03303) freezes a projection
+and learns coefficients. [GaLore](https://proceedings.mlr.press/v235/zhao24s.html) projects gradients
+to reduce optimizer memory. Here the empirical question is whether reusing the projected inputs across
+steps saves enough time to justify restricting first-layer updates. The experiment makes no priority claim.
 
-1. Run full‑batch GD for *N*₀ = 10 steps and log the first‑layer gradients.
-2. Stack them into a matrix **G** and compute its truncated SVD.
-3. Keep the top‑*k* right singular vectors—empirically *k = 2–4* already explains ≥ 90 % of variance.
+## Reproduce
 
-### 3.2 Projected Updates
+Python 3.14.7 on macOS produced the recorded runs. The tests also run in a standard Python 3.13 container
+with `make ci-docker`. The ISOLET reader needs `gzip` with Unix compress support.
 
-For the next *N* steps we:
+```bash
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+python summarize.py
 
-* back‑prop once,
-* project the raw first‑layer gradient onto that *k‑dim* subspace, and
-* update weights with the projected vector **only** (cheaper matrix multiply, fewer FLOPs in later layers if extended).
+mkdir -p local
+curl -fL 'https://archive.ics.uci.edu/static/public/240/human+activity+recognition+using+smartphones.zip' -o local/har.zip
+curl -fL 'https://archive.ics.uci.edu/static/public/54/isolet.zip' -o local/isolet.zip
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+python verify_fits.py local/har.zip local/isolet.zip wider.csv
+python pilot.py local/har.zip local/runs.csv
+python optimizer_check.py local/har.zip local/isolet.zip local/check.csv
+python optimizer_check.py --refresh local/har.zip local/isolet.zip local/refresh.csv
+python optimizer_check.py --refresh --wider local/har.zip local/isolet.zip local/wider.csv
+python summarize.py local/wider.csv
+```
 
-### 3.3 Detecting Drift
-
-Every so often we still compute a tiny control sample of full gradients. If:
-
-* smoothed loss stops dropping **or**
-* projection error on the control set exceeds a threshold
-
-we re‑run the SVD and continue.
-
----
-
-## 4  Toy Results (4 Datasets)
-
-| Dataset                     | Baseline Acc | SVD Acc  |  Δ Acc | Grad FLOPs ↓ | Wall‑time ↓ |
-| --------------------------- | ------------ | -------- | ------ | ------------ | ----------- |
-| Synthetic (20 feat.)        | 0.53         | **0.54** | +0.01  |  ≈ ‑75 %     |  ≈ ‑45 %    |
-| Breast‑Cancer (30 feat.)    | 0.62         | **0.65** | +0.03  |  ≈ ‑75 %     |  ≈ ‑40 %    |
-| Digits 1‑vs‑rest (64 feat.) | 0.87         | **0.87** | ±0.00  |  ≈ ‑70 %     |  ≈ ‑35 %    |
-| Diabetes (binarised)        | 0.73         | **0.74** | +0.01  |  ≈ ‑70 %     |  ≈ ‑30 %    |
-
-*Setup*: two‑layer MLP, 1‑hidden‑layer = 10 units, batch GD 20 epochs; first 10 epochs used to fit SVD; rank = 2.  Times measured on CPU laptop for fairness.
-
-**Take‑away** – even this naïve projection recovers or slightly *improves* accuracy while cutting per‑step gradient FLOPs by \~3–4×.
-
----
-
-## 5  Limitations & Next Steps
-
-*Temporal trap.* If we only ever update in the learned subspace it cannot evolve. We fix this with occasional full‑gradient sweeps or *rotating* which parameters get fully updated.
-
-*Small nets only.* All experiments are ≤ 1 k parameters. We need CUDA profiling on a modern transformer block to see if the saving survives.
-
-*Projection placeholder.* In the public repo we still call `.fit()` for the second phase to keep the demo lightweight; a real implementation would inject custom back‑prop hooks to project gradients before the optimiser sees them.
-
-\### What’s next?
-
-* **Real subspace projection** in PyTorch, so the whole back‑prop graph prunes unnecessary ops.
-* **Adaptive rank** – grow *r* only when projection error rises.
-* **Drift monitor** based on loss curvature, not just control gradients.
-
----
-
-> **The punchline**: gradient redundancy is not just a communication artefact—it’s a compute opportunity. Early experiments hint that we can throw away 70–90 % of first‑layer gradient FLOPs and still converge, sometimes *better*. The challenge now is to make that true for big models and production kernels.
-
+The optional replay checks saved choices to within 0.000001 on the original hardware. Different math
+libraries can change the last digits or the basis produced by QR. The scripts verify the input archives by SHA-256, refuse to overwrite existing outputs and flush each fit
+to disk. Timing-based step counts and predictions can vary by machine. In the pilot, `full` means 80
+ordinary steps and `matched` is the shorter comparison. In the three optimizer studies, `full` is the
+time-matched comparison and `full80` always uses 80 steps. The `wins` column compares each method's
+log loss to `full` on the same seed. The tests compare cached updates against an independent implementation
+that materializes and projects the full gradient at every step.
