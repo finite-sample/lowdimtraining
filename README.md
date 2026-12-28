@@ -76,7 +76,8 @@ the method to fixed features or the first trainable layer above a frozen represe
    columns of the weight change over the first ten steps.
 4. [Refreshing the basis](refresh.csv) improved on the fixed approach. Every spoken-letter run chose
    the highest learning rate offered. [Widening the grid](wider.csv) with fresh initializations narrowed
-   the advantage over the shorter ordinary run. We used the same test sets throughout this exploration.
+   the spoken-letter advantage over the shorter ordinary run. We used the same test sets throughout
+   this exploration.
 
 ## Related work
 
@@ -112,7 +113,8 @@ python summarize.py local/wider.csv
 The optional replay checks saved choices to within 0.000001 on the original hardware. Different math
 libraries can change the last digits or the basis produced by QR. The scripts verify the input archives by SHA-256, refuse to overwrite existing outputs and flush each fit
 to disk. Timing-based step counts and predictions can vary by machine. In the pilot, `full` means 80
-ordinary steps and `matched` is the shorter comparison. In the three optimizer studies, `full` is the
+ordinary steps. The time-matched ordinary run (`matched`) took 36 to 82 steps, depending on the task
+and initialization. In the three optimizer studies, `full` is the
 time-matched comparison and `full80` always uses 80 steps. The `wins` column compares each method's
 log loss to `full` on the same seed. The tests compare cached updates against an independent implementation
 that materializes and projects the full gradient at every step.
